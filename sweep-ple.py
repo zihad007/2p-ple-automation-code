@@ -10,11 +10,16 @@ At the start:
   - Loads a saved experiment (grating wait once only)
   - Sets integration time (kept for all wavelengths)
 
+The MFF101 flipper holds the PM100D: Position 1 (horizontal) lets the beam
+pass to the sample, Position 2 (vertical) puts the power meter in the beam.
+It is connected and set to Position 1 during the pre-checks.
+
 Then runs the full power-convergence sweep (with optional alignment checks).
-After power convergence at each wavelength:
-  - Acquires a LightField frame saved as "PLE<wavelength>"
+At each wavelength the flipper goes to Position 2 for power convergence. Then:
   - Logs wavelength, power (mW), and integration time (s)
-  - Closes the shutter
+  - Flips MFF101 to Position 1, waits 0.5 s, opens the SC30 beam shutter
+  - Acquires a LightField frame saved as "PLE<wavelength>"
+  - Closes the shutters
   - Moves to the next wavelength
 
 Usage
@@ -25,6 +30,15 @@ Usage
 # ---------------------------------------------------------------------------
 # LightField assemblies must be loaded before other local imports
 # ---------------------------------------------------------------------------
+import warnings
+# pylablib (imported by the device modules) still uses pkg_resources, which
+# setuptools flags as deprecated. Harmless; silence only that warning.
+warnings.filterwarnings(
+    "ignore",
+    message="pkg_resources is deprecated",
+    category=UserWarning,
+)
+
 import clr
 import os
 import sys
@@ -66,6 +80,7 @@ from datetime import datetime
 import pm100d
 import k10cr2
 import sc30
+import mff101
 from power_convergence import converge_power, TOLERANCE_MW, SETTLE_S
 
 # ---------------------------------------------------------------------------
@@ -178,8 +193,9 @@ def run_sweep(
     wavelengths_nm,
     target_mw,
     sc30_ser,
+    flipper,
     tolerance_mw=TOLERANCE_MW,
-    angle_min=86.0,
+    angle_min=75.0,
     angle_max=100.0,
     laser_stabilize_s=5,
     shutter_stabilize_s=4,
@@ -203,110 +219,124 @@ def run_sweep(
 
     log = []
 
-    for i, wl in enumerate(wavelengths_nm):
-        # -- Optional alignment check (not before the first wavelength) --
-        if alignment_mode and i > 0 and i % alignment_interval == 0:
-            do_alignment_check(ser, sc30_ser)
+    try:
+        for i, wl in enumerate(wavelengths_nm):
+            # -- Optional alignment check (not before the first wavelength) --
+            if alignment_mode and i > 0 and i % alignment_interval == 0:
+                do_alignment_check(ser, sc30_ser)
 
-        print(f"\n{'='*65}")
-        print(f"  Wavelength: {wl} nm  |  Target: {target_mw:.3f} mW  |  [{i+1}/{len(wavelengths_nm)}]")
-        print(f"{'='*65}")
+            print(f"\n{'='*65}")
+            print(f"  Wavelength: {wl} nm  |  Target: {target_mw:.3f} mW  |  [{i+1}/{len(wavelengths_nm)}]")
+            print(f"{'='*65}")
 
-        # -- Set laser wavelength --
-        ack = set_wavelength(ser, wl)
-        print(f"  Laser set response : {ack!r}")
+            # -- Put the power meter in the beam (MFF101 Position 2, vertical) --
+            print("  Moving MFF101 to Position 2 (power meter in beam)...")
+            mff101.move_to_position(flipper, 2)
 
-        # -- Poll until wavelength is confirmed (±0.5 nm), up to WL_MAX_WAIT_S --
-        confirmed = None
-        for poll_n in range(int(WL_MAX_WAIT_S / WL_POLL_INTERVAL)):
-            time.sleep(WL_POLL_INTERVAL)
-            confirmed = get_wavelength(ser)
-            if confirmed is not None and abs(confirmed - wl) <= WL_TOLERANCE_NM:
-                print(f"  Wavelength confirmed: {confirmed:.1f} nm")
-                break
-            if confirmed is not None:
-                print(f"  Waiting for wavelength... current: {confirmed:.1f} nm (target {wl:.1f} nm)")
-            # If 5 s have passed and the laser hasn't started moving at all,
-            # resend the wavelength command — the first one may have been lost.
-            if poll_n == 4 and confirmed is not None and abs(confirmed - wl) > 1.0:
-                print("  No movement detected — resending wavelength command...")
-                ack = set_wavelength(ser, wl)
-                print(f"  Laser set response (retry): {ack!r}")
-        else:
-            print(f"  WARNING: Wavelength did not reach {wl:.1f} nm within {WL_MAX_WAIT_S} s "
-                  f"(last reading: {confirmed}). Continuing anyway.")
+            # -- Set laser wavelength --
+            ack = set_wavelength(ser, wl)
+            print(f"  Laser set response : {ack!r}")
 
-        # -- Set PM100D calibration wavelength --
-        pm100d.set_wavelength(instr, wl)
+            # -- Poll until wavelength is confirmed (±0.5 nm), up to WL_MAX_WAIT_S --
+            confirmed = None
+            for poll_n in range(int(WL_MAX_WAIT_S / WL_POLL_INTERVAL)):
+                time.sleep(WL_POLL_INTERVAL)
+                confirmed = get_wavelength(ser)
+                if confirmed is not None and abs(confirmed - wl) <= WL_TOLERANCE_NM:
+                    print(f"  Wavelength confirmed: {confirmed:.1f} nm")
+                    break
+                if confirmed is not None:
+                    print(f"  Waiting for wavelength... current: {confirmed:.1f} nm (target {wl:.1f} nm)")
+                # If 5 s have passed and the laser hasn't started moving at all,
+                # resend the wavelength command — the first one may have been lost.
+                if poll_n == 4 and confirmed is not None and abs(confirmed - wl) > 1.0:
+                    print("  No movement detected — resending wavelength command...")
+                    ack = set_wavelength(ser, wl)
+                    print(f"  Laser set response (retry): {ack!r}")
+            else:
+                print(f"  WARNING: Wavelength did not reach {wl:.1f} nm within {WL_MAX_WAIT_S} s "
+                      f"(last reading: {confirmed}). Continuing anyway.")
 
-        # -- Wait for laser to stabilize --
-        print(f"  Waiting {laser_stabilize_s} s for laser to stabilize...")
-        time.sleep(laser_stabilize_s)
+            # -- Set PM100D calibration wavelength --
+            pm100d.set_wavelength(instr, wl)
 
-        # -- Open shutter --
-        ack = set_shutter(ser, True)
-        print(f"  Shutter open: {ack!r}")
+            # -- Wait for laser to stabilize --
+            print(f"  Waiting {laser_stabilize_s} s for laser to stabilize...")
+            time.sleep(laser_stabilize_s)
 
-        # -- Wait for power to stabilize after shutter open --
-        print(f"  Waiting {shutter_stabilize_s} s for power to stabilize...")
-        time.sleep(shutter_stabilize_s)
+            # -- Open shutter --
+            ack = set_shutter(ser, True)
+            print(f"  Shutter open: {ack!r}")
 
-        # -- Read power --
-        p_mw = pm100d.get_power(instr) * 1e3
-        print(f"  Initial power : {p_mw:.3f} mW")
+            # -- Wait for power to stabilize after shutter open --
+            print(f"  Waiting {shutter_stabilize_s} s for power to stabilize...")
+            time.sleep(shutter_stabilize_s)
 
-        # -- Converge if needed --
-        if abs(p_mw - target_mw) > tolerance_mw:
-            print(f"  Outside tolerance ({tolerance_mw:.3f} mW). Running convergence...")
-            try:
-                final_angle, p_mw = converge_power(
-                    glp_stage, hwp_stage, instr,
-                    target_mw=target_mw,
-                    tolerance_mw=tolerance_mw,
-                    angle_min=angle_min,
-                    angle_max=angle_max,
-                )
-            except (ValueError, RuntimeError) as exc:
-                print(f"  WARNING: Convergence failed — {exc}")
-                print("  Logging current power and continuing.")
-                p_mw = pm100d.get_power(instr) * 1e3
-        else:
-            print("  Already within tolerance. No adjustment needed.")
+            # -- Read power --
+            p_mw = pm100d.get_power(instr) * 1e3
+            print(f"  Initial power : {p_mw:.3f} mW")
 
-        # -- Record final angles --
-        glp_deg = k10cr2.get_angle(glp_stage)
-        hwp_deg = k10cr2.get_angle(hwp_stage)
-        print(f"  Power converged : {p_mw:.3f} mW | GLP {glp_deg:.4f} deg | HWP {hwp_deg:.4f} deg")
+            # -- Converge if needed --
+            if abs(p_mw - target_mw) > tolerance_mw:
+                print(f"  Outside tolerance ({tolerance_mw:.3f} mW). Running convergence...")
+                try:
+                    final_angle, p_mw = converge_power(
+                        glp_stage, hwp_stage, instr,
+                        target_mw=target_mw,
+                        tolerance_mw=tolerance_mw,
+                        angle_min=angle_min,
+                        angle_max=angle_max,
+                    )
+                except (ValueError, RuntimeError) as exc:
+                    print(f"  WARNING: Convergence failed — {exc}")
+                    print("  Logging current power and continuing.")
+                    p_mw = pm100d.get_power(instr) * 1e3
+            else:
+                print("  Already within tolerance. No adjustment needed.")
 
-        # -- Wait for power to settle, then log --
-        print("  Waiting 4 s for power to settle after convergence...")
-        time.sleep(4)
-        p_mw = pm100d.get_power(instr) * 1e3
-        print(f"  Power at acquisition : {p_mw:.3f} mW")
+            # -- Record final angles --
+            glp_deg = k10cr2.get_angle(glp_stage)
+            hwp_deg = k10cr2.get_angle(hwp_stage)
+            print(f"  Power converged : {p_mw:.3f} mW | GLP {glp_deg:.4f} deg | HWP {hwp_deg:.4f} deg")
 
-        log.append({
-            "wavelength_nm":    wl,
-            "power_mw":         round(p_mw, 4),
-            "integration_time_s": int_time_s,
-            "glp_deg":          round(glp_deg, 4),
-            "hwp_deg":          round(hwp_deg, 4),
-            "lf_file":          "",   # filled in below
-        })
-        print(f"  LOGGED: {wl} nm | {p_mw:.3f} mW | {int_time_s} s integration")
+            # -- Wait for power to stabilize after convergence --
+            print("  Waiting 4 s for power to stabilize after convergence...")
+            time.sleep(4)
 
-        # -- Open beam shutter, acquire LightField frame, close both shutters --
-        print("  Opening beam shutter (SC30)...")
-        sc30.open_shutter(sc30_ser)
+            # -- Read and register power (flipper still in Position 2) --
+            p_mw = pm100d.get_power(instr) * 1e3
+            print(f"  Registered power : {p_mw:.3f} mW")
 
-        print("  Acquiring LightField frame...")
-        saved_path, base_name = lf_acquire(experiment, wl, folder_path)
-        print(f"  LightField saved: {saved_path}")
+            log.append({
+                "wavelength_nm":    wl,
+                "power_mw":         round(p_mw, 4),
+                "integration_time_s": int_time_s,
+                "glp_deg":          round(glp_deg, 4),
+                "hwp_deg":          round(hwp_deg, 4),
+                "lf_file":          "",   # filled in below
+            })
+            print(f"  LOGGED: {wl} nm | {p_mw:.3f} mW | {int_time_s} s integration")
 
-        sc30.close_shutter(sc30_ser)
-        ack = set_shutter(ser, False)
-        print(f"  Beam shutter and laser shutter closed: {ack!r}")
+            # -- Clear the beam path (MFF101 Position 1, horizontal), then open SC30 --
+            print("  Moving MFF101 to Position 1 (beam to sample)...")
+            mff101.move_to_position(flipper, 1)
+            time.sleep(0.5)
+            print("  Opening beam shutter (SC30)...")
+            sc30.open_shutter(sc30_ser)
 
-        log[-1]["lf_file"] = saved_path
+            # -- Acquire LightField frame, close both shutters --
+            print("  Acquiring LightField frame...")
+            saved_path, base_name = lf_acquire(experiment, wl, folder_path)
+            print(f"  LightField saved: {saved_path}")
+
+            sc30.close_shutter(sc30_ser)
+            ack = set_shutter(ser, False)
+            print(f"  Beam shutter and laser shutter closed: {ack!r}")
+
+            log[-1]["lf_file"] = saved_path
+
+    except KeyboardInterrupt:
+        print(f"\n\nSweep interrupted by user — {len(log)} wavelength(s) logged so far.")
 
     return log
 
@@ -345,6 +375,11 @@ if __name__ == "__main__":
     print()
 
     # ------------------------------------------------------------------
+    # Name the output folder (timestamp gets appended automatically)
+    # ------------------------------------------------------------------
+    run_label = input("Name for this run's LightField output folder: ").strip()
+
+    # ------------------------------------------------------------------
     # 0a. Verify PM100D is connected and functional
     # ------------------------------------------------------------------
     print("Checking PM100D connection...")
@@ -361,7 +396,20 @@ if __name__ == "__main__":
         sys.exit(1)
 
     # ------------------------------------------------------------------
-    # 0b. Connect SC30 beam shutter and ensure it is closed
+    # 0b. Connect MFF101 flipper and set it to Position 1 (horizontal)
+    # ------------------------------------------------------------------
+    print("Checking MFF101 connection...")
+    try:
+        flipper = mff101.open_flipper()
+        mff101.move_to_position(flipper, 1)
+        print("MFF101 connected and in Position 1 (horizontal).\n")
+    except Exception as _exc:
+        print(f"\nERROR: MFF101 not connected or not responding — {_exc}")
+        print("Close Kinesis/APT if open, check the USB connection, then restart.")
+        sys.exit(1)
+
+    # ------------------------------------------------------------------
+    # 0c. Connect SC30 beam shutter and ensure it is closed
     # ------------------------------------------------------------------
     sc30_ser = sc30.open_controller()
     sc30.close_shutter(sc30_ser)
@@ -379,8 +427,8 @@ if __name__ == "__main__":
     # ------------------------------------------------------------------
     # 2. Create output folder (LightField save settings applied after Load)
     # ------------------------------------------------------------------
-    date_str    = datetime.now().strftime("%Y%m%d")
-    folder_name = f"{date_str}_Zihad"
+    date_str    = datetime.now().strftime("%Y%m%d_%H%M%S")
+    folder_name = f"{run_label}_{date_str}" if run_label else date_str
     folder_path = os.path.join(SCRIPT_DIR, folder_name)
 
     os.makedirs(folder_path, exist_ok=True)
@@ -529,16 +577,16 @@ if __name__ == "__main__":
 
     # -- Polarization selection --
     print("Select output polarization:")
-    print("  [1] P-pol  (POL -> 112 deg)")
-    print("  [2] S-pol  (POL -> 22 deg)")
+    print("  [1] P-pol  (POL -> 133 deg)")
+    print("  [2] S-pol  (POL -> 43 deg)")
     while True:
         pol_choice = input("Enter 1 or 2: ").strip()
         if pol_choice == "1":
-            pol_target_deg = 112.0
+            pol_target_deg = 133.0
             pol_label = "P-pol"
             break
         elif pol_choice == "2":
-            pol_target_deg = 22.0
+            pol_target_deg = 43.0
             pol_label = "S-pol"
             break
         print("  Invalid choice — enter 1 or 2.")
@@ -607,9 +655,9 @@ if __name__ == "__main__":
     tol_input  = input(f"Tolerance (mW) [default {TOLERANCE_MW}]: ").strip()
     tolerance  = float(tol_input) if tol_input else TOLERANCE_MW
 
-    amin_input = input("GLP angle_min (deg) [default 86.0]: ").strip()
+    amin_input = input("GLP angle_min (deg) [default 75.0]: ").strip()
     amax_input = input("GLP angle_max (deg) [default 100.0]: ").strip()
-    angle_min  = float(amin_input) if amin_input else 86.0
+    angle_min  = float(amin_input) if amin_input else 75.0
     angle_max  = float(amax_input) if amax_input else 100.0
 
     # ------------------------------------------------------------------
@@ -648,6 +696,7 @@ if __name__ == "__main__":
                 wavelengths_nm=wavelengths,
                 target_mw=target_mw,
                 sc30_ser=sc30_ser,
+                flipper=flipper,
                 tolerance_mw=tolerance,
                 angle_min=angle_min,
                 angle_max=angle_max,
@@ -656,7 +705,7 @@ if __name__ == "__main__":
             )
 
     except KeyboardInterrupt:
-        print("\n\nSweep interrupted by user.")
+        print("\n\nInterrupted before sweep loop started.")
 
     except serial.SerialException as exc:
         print(f"\nSerial error on {PORT}: {exc}")
@@ -677,11 +726,11 @@ if __name__ == "__main__":
         except Exception:
             pass
 
-        reset = input("\nReturn GLP to 86.0 deg and HWP to 6.0 deg? [Y/n]: ").strip().lower()
+        reset = input("\nReturn GLP to 75.0 deg and HWP to 66.0 deg? [Y/n]: ").strip().lower()
         if reset != "n":
-            print("Returning GLP to 86.0 deg and HWP to 6.0 deg ...")
-            k10cr2.set_angle(glp_stage, 86.0)
-            k10cr2.set_angle(hwp_stage, 6.0)
+            print("Returning GLP to 75.0 deg and HWP to 66.0 deg ...")
+            k10cr2.set_angle(glp_stage, 75.0)
+            k10cr2.set_angle(hwp_stage, 66.0)
             print(f"  GLP : {k10cr2.get_angle(glp_stage):.4f} deg")
             print(f"  HWP : {k10cr2.get_angle(hwp_stage):.4f} deg")
         else:
@@ -691,6 +740,7 @@ if __name__ == "__main__":
         k10cr2.close_stage(glp_stage)
         k10cr2.close_stage(hwp_stage)
         k10cr2.close_stage(pol_stage)
+        mff101.close_flipper(flipper)
         pm100d.close_meter(rm, instr)
         auto.Dispose()
         print("All connections closed.")

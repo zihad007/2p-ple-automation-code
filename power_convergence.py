@@ -33,8 +33,15 @@ Run directly:
 Or import converge_power() into another script.
 """
 
+import os
 import time
 import sys
+
+# Find pm100d.py and k10cr2.py next to this script however it is launched
+# (Spyder does not always search the script's own folder)
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
 
 import pm100d
 import k10cr2
@@ -52,7 +59,7 @@ def converge_power(
     glp_stage, hwp_stage, instr,
     target_mw,
     tolerance_mw=TOLERANCE_MW,
-    angle_min=86,
+    angle_min=75,
     angle_max=100,
     max_iter=50,
     settle_s=SETTLE_S,
